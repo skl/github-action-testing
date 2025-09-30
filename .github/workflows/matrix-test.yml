@@ -1,0 +1,19 @@
+name: Matrix Test
+
+on:
+    push:
+        branches: [main]
+    pull_request:
+        branches: [main]
+    workflow_dispatch:
+
+jobs:
+    test:
+        runs-on: ubuntu-latest
+        strategy:
+            matrix:
+                ubuntu-version: [20.04, 22.04, 24.04]
+
+        steps:
+            - name: Run uname command
+              run: uname -a

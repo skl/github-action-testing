@@ -110,8 +110,9 @@ mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 echo "PROBE_GUEST_UNAME=$(uname -a)"
 echo "PROBE_GUEST_ARCH=$(uname -m)"
 echo "PROBE_BENCH_BEGIN=$(awk '{print $1}' /proc/uptime)"
-# ~64MiB sequential copy; cheap on KVM, a useful TCG CPU+MMU proxy.
-dd if=/dev/zero of=/dev/null bs=4096 count=16384 2>/dev/null
+# CPU+MMU proxy: hash 128MiB of zeros. Sequential dd is too cheap on KVM
+# (previous run: 30ms) to measure the TCG ratio.
+dd if=/dev/zero bs=1M count=128 2>/dev/null | sha256sum >/dev/null
 echo "PROBE_BENCH_END=$(awk '{print $1}' /proc/uptime)"
 echo "PROBE_OK"
 echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
@@ -129,23 +130,34 @@ build_initramfs amd64 "$WORKDIR/initrd-amd64.cpio.gz"
 build_initramfs arm64 "$WORKDIR/initrd-arm64.cpio.gz"
 
 pull_lvh_kernel() {
-    local arch="$1" dest_dir="$2" cid kdir vmlinuz
+    local arch="$1" dest_dir="$2" cid kernel
     mkdir -p "$dest_dir"
     echo "pulling LVH $LVH_TAG_HINT platform=linux/${arch}" >&2
     docker pull --quiet --platform "linux/${arch}" "$LVH_REF" >&2
     cid="$(docker create --platform "linux/${arch}" "$LVH_REF")"
-    docker cp "${cid}:/data" "$dest_dir/data"
+    echo "--- image root (docker export, first 80 paths) ---" >&2
+    docker export "$cid" | tar -t | head -80 >&2 || true
+    # Copy whatever exists; arm64 layout is not assumed to match amd64.
+    docker cp "${cid}:/" "$dest_dir/root" 2>/dev/null || true
     docker rm "$cid" >/dev/null
-    kdir="$(ls -d "$dest_dir"/data/kernels/*/ | head -1)"
-    vmlinuz="$(ls "$kdir"/boot/vmlinuz-* 2>/dev/null | head -1 || true)"
-    if [[ -z "$vmlinuz" ]]; then
-        echo "no vmlinuz in $kdir/boot:" >&2
-        ls -la "$kdir/boot" >&2 || true
+    sudo chmod -R a+rX "$dest_dir" 2>/dev/null || true
+    echo "--- extracted files matching kernel names ---" >&2
+    find "$dest_dir" \( \
+        -iname 'vmlinuz*' -o -iname 'Image' -o -iname 'Image.gz' \
+        -o -iname 'vmlinux*' -o -iname 'bzImage' \
+    \) -type f -print 2>/dev/null | tee "$dest_dir/kernel-candidates" >&2
+    kernel="$(grep -E '/vmlinuz-|/Image\.gz$|/Image$|/bzImage$' "$dest_dir/kernel-candidates" | grep -v '/boot/vmlinuz-.*azure' | head -1 || true)"
+    if [[ -z "$kernel" ]]; then
+        kernel="$(head -1 "$dest_dir/kernel-candidates" || true)"
+    fi
+    if [[ -z "$kernel" || "$kernel" == /boot/* ]]; then
+        echo "no LVH kernel found for $arch; dumping dest tree" >&2
+        find "$dest_dir" -maxdepth 6 -print | head -80 >&2
         return 1
     fi
-    file "$vmlinuz" >&2 || true
-    ls -lh "$vmlinuz" >&2
-    printf '%s\n' "$vmlinuz"
+    file "$kernel" >&2 || true
+    ls -lh "$kernel" >&2
+    printf '%s\n' "$kernel"
 }
 
 boot_guest() {
@@ -234,7 +246,7 @@ fi
 
 if [[ -n "$ARM64_KERNEL" ]]; then
     section "arm64 guest under TCG (LVH kernel, no KVM required)"
-    boot_guest ARM64_TCG 600 qemu-system-aarch64 \
+    boot_guest ARM64_TCG 900 qemu-system-aarch64 \
         -M virt -cpu max -accel tcg,thread=multi \
         -- "$ARM64_KERNEL" "$WORKDIR/initrd-arm64.cpio.gz" \
         "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init panic=3 loglevel=7"

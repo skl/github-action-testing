@@ -1,0 +1,32 @@
+name: qemu-kvm-probe
+
+# Isolated evidence for OBI ARM VM / BPF-verifier research.
+# Not part of OBI CI. Safe to re-run via workflow_dispatch.
+
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    branches: [main, probe/**]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Probe (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Probe KVM, QEMU TCG, and LVH arm64 boot
+        run: bash scripts/qemu-kvm-probe.sh

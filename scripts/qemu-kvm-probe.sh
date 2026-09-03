@@ -15,10 +15,12 @@ trap 'rm -rf "$WORKDIR"' EXIT
 cd "$WORKDIR"
 : >"$PROBE_FILE"
 
-# Same LVH tag OBI uses for 6.12-lts in internal/test/vm/kernels.yaml.
-# Digest is the multi-arch index digest (amd64 + arm64).
-LVH_REF="quay.io/lvh-images/kernel-images@sha256:2ba514be39c7f676a8140c4b376554c59ff4926406072b63d341bae8c26d753d"
+# Same LVH tag OBI uses for 6.12-lts. The index digest cannot be pulled twice
+# with different --platform values (docker: "cannot overwrite digest"), so we
+# pull the per-architecture manifest digests from that index.
 LVH_TAG_HINT="6.12-20260824.013042"
+LVH_AMD64_REF="quay.io/lvh-images/kernel-images@sha256:5c9eed1cc0738ce00273083f924ba288923e82a865dda18fc25aad9e02099d35"
+LVH_ARM64_REF="quay.io/lvh-images/kernel-images@sha256:387e3507d39d627f55b0a5ba227af5b2d6ca39f6336e58b0eb7fb7f4685414a9"
 BUSYBOX_IMAGE="busybox:1.37.0-musl"
 
 record() {
@@ -130,28 +132,30 @@ build_initramfs amd64 "$WORKDIR/initrd-amd64.cpio.gz"
 build_initramfs arm64 "$WORKDIR/initrd-arm64.cpio.gz"
 
 pull_lvh_kernel() {
-    local arch="$1" dest_dir="$2" cid kernel
+    local arch="$1" dest_dir="$2" ref="$3" cid kernel
     mkdir -p "$dest_dir"
-    echo "pulling LVH $LVH_TAG_HINT platform=linux/${arch}" >&2
-    docker pull --quiet --platform "linux/${arch}" "$LVH_REF" >&2
-    cid="$(docker create --platform "linux/${arch}" "$LVH_REF")"
-    echo "--- image root (docker export, first 80 paths) ---" >&2
-    docker export "$cid" | tar -t | head -80 >&2 || true
-    # Copy whatever exists; arm64 layout is not assumed to match amd64.
-    docker cp "${cid}:/" "$dest_dir/root" 2>/dev/null || true
+    echo "pulling LVH $LVH_TAG_HINT $arch from $ref" >&2
+    if ! docker pull --quiet --platform "linux/${arch}" "$ref" >&2; then
+        echo "docker pull failed for $arch" >&2
+        return 1
+    fi
+    cid="$(docker create --platform "linux/${arch}" "$ref")"
+    if [[ -z "$cid" ]]; then
+        echo "docker create failed for $arch" >&2
+        return 1
+    fi
+    docker cp "${cid}:/data" "$dest_dir/data" >&2 || true
+    echo "--- $arch image paths matching kernel/data ---" >&2
+    docker export "$cid" | tar -t | grep -E 'kernel|boot|vmlinuz|Image|data/' | head -60 >&2 || true
     docker rm "$cid" >/dev/null
     sudo chmod -R a+rX "$dest_dir" 2>/dev/null || true
-    echo "--- extracted files matching kernel names ---" >&2
     find "$dest_dir" \( \
         -iname 'vmlinuz*' -o -iname 'Image' -o -iname 'Image.gz' \
         -o -iname 'vmlinux*' -o -iname 'bzImage' \
     \) -type f -print 2>/dev/null | tee "$dest_dir/kernel-candidates" >&2
-    kernel="$(grep -E '/vmlinuz-|/Image\.gz$|/Image$|/bzImage$' "$dest_dir/kernel-candidates" | grep -v '/boot/vmlinuz-.*azure' | head -1 || true)"
+    kernel="$(grep -E '/vmlinuz-|/Image\.gz$|/Image$|/bzImage$' "$dest_dir/kernel-candidates" | head -1 || true)"
     if [[ -z "$kernel" ]]; then
-        kernel="$(head -1 "$dest_dir/kernel-candidates" || true)"
-    fi
-    if [[ -z "$kernel" || "$kernel" == /boot/* ]]; then
-        echo "no LVH kernel found for $arch; dumping dest tree" >&2
+        echo "no LVH kernel found for $arch" >&2
         find "$dest_dir" -maxdepth 6 -print | head -80 >&2
         return 1
     fi
@@ -213,14 +217,14 @@ probe_get() {
 section "pull LVH kernels"
 AMD64_KERNEL=""
 ARM64_KERNEL=""
-if AMD64_KERNEL="$(pull_lvh_kernel amd64 "$WORKDIR/lvh-amd64")"; then
+if AMD64_KERNEL="$(pull_lvh_kernel amd64 "$WORKDIR/lvh-amd64" "$LVH_AMD64_REF")"; then
     record LVH_AMD64_PULL yes
     record LVH_AMD64_FILE "$(file -b "$AMD64_KERNEL")"
 else
     record LVH_AMD64_PULL no
     AMD64_KERNEL=""
 fi
-if ARM64_KERNEL="$(pull_lvh_kernel arm64 "$WORKDIR/lvh-arm64")"; then
+if ARM64_KERNEL="$(pull_lvh_kernel arm64 "$WORKDIR/lvh-arm64" "$LVH_ARM64_REF")"; then
     record LVH_ARM64_PULL yes
     record LVH_ARM64_FILE "$(file -b "$ARM64_KERNEL")"
 else
